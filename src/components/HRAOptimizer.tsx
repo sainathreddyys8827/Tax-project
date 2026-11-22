@@ -1,6 +1,5 @@
-import React, { useState, useEffect } from "react";
-import { Calculator, ArrowRight, Info, Home, CheckCircle2, AlertCircle } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import React, { useState, useEffect, useCallback } from "react";
+import { Calculator, Info, Home, CheckCircle2, AlertCircle, Zap } from "lucide-react";
 import { calculateHRAExemption, HRACalculationResult } from "@/lib/taxCalculations";
 
 interface HRAOptimizerProps {
@@ -46,7 +45,6 @@ export function HRAOptimizer({
   const [isMetro, setIsMetro] = useState<boolean>(initialIsMetro);
   const [result, setResult] = useState<HRACalculationResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>("");
-  const [isLoading, setIsLoading] = useState<boolean>(false);
 
   // Sync when initial props change
   useEffect(() => {
@@ -65,18 +63,70 @@ export function HRAOptimizer({
     setIsMetro(initialIsMetro);
   }, [initialBasic, initialHra, initialRent, initialIsMetro]);
 
-  // Gross salary sync
+  // ── Live calculation: recalculate whenever any input changes ──────────────
+  const runCalculation = useCallback(
+    (basic: string, hra: string, rent: string, metro: boolean) => {
+      const basicNum = parseFloat(basic);
+      const hraNum = parseFloat(hra);
+      const rentNum = parseFloat(rent);
+
+      if (!isNaN(basicNum) && basicNum > 0 && !isNaN(hraNum) && hraNum >= 0 && !isNaN(rentNum) && rentNum >= 0) {
+        setErrorMessage("");
+        const res = calculateHRAExemption(basicNum, hraNum, rentNum, metro);
+        setResult(res);
+        if (onUpdate) onUpdate(res);
+      } else if (basic || hra || rent) {
+        // Some fields filled but incomplete — keep last valid result visible
+      }
+    },
+    [onUpdate]
+  );
+
+  useEffect(() => {
+    runCalculation(annualBasic, annualHra, annualRent, isMetro);
+  }, [annualBasic, annualHra, annualRent, isMetro, runCalculation]);
+
+  // ── Gross salary: sync monthly↔annual + auto-populate Basic/HRA/Rent ──────
   const handleMonthlySalaryChange = (val: string) => {
     setMonthlySalary(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num >= 0) setAnnualSalary(String(Math.round(num * 12)));
-    else if (val === "") setAnnualSalary("");
+    if (!isNaN(num) && num > 0) {
+      const annual = Math.round(num * 12);
+      setAnnualSalary(String(annual));
+      autoPopulateFromGross(annual);
+    } else if (val === "") {
+      setAnnualSalary("");
+    }
   };
+
   const handleAnnualSalaryChange = (val: string) => {
     setAnnualSalary(val);
     const num = parseFloat(val);
-    if (!isNaN(num) && num >= 0) setMonthlySalary(String(Math.round(num / 12)));
-    else if (val === "") setMonthlySalary("");
+    if (!isNaN(num) && num > 0) {
+      setMonthlySalary(String(Math.round(num / 12)));
+      autoPopulateFromGross(num);
+    } else if (val === "") {
+      setMonthlySalary("");
+    }
+  };
+
+  // Auto-populate Basic (50%), HRA (20%), Rent (18%) from gross if fields are empty
+  const autoPopulateFromGross = (grossAnnual: number) => {
+    if (!annualBasic) {
+      const basic = Math.round(grossAnnual * 0.5);
+      setAnnualBasic(String(basic));
+      setMonthlyBasic(String(Math.round(basic / 12)));
+    }
+    if (!annualHra) {
+      const hra = Math.round(grossAnnual * 0.2);
+      setAnnualHra(String(hra));
+      setMonthlyHra(String(Math.round(hra / 12)));
+    }
+    if (!annualRent) {
+      const rent = Math.round(grossAnnual * 0.18);
+      setAnnualRent(String(rent));
+      setMonthlyRent(String(Math.round(rent / 12)));
+    }
   };
 
   // Synchronizers without infinite loops
@@ -146,83 +196,14 @@ export function HRAOptimizer({
     }
   };
 
-  const handleCalculate = async () => {
-    const basicNum = parseFloat(annualBasic);
-    const hraNum = parseFloat(annualHra);
-    const rentNum = parseFloat(annualRent);
-
-    if (isNaN(basicNum) || basicNum <= 0) {
-      setErrorMessage("Please enter a valid Annual Basic Salary greater than 0.");
-      return;
-    }
-    if (isNaN(hraNum) || hraNum < 0) {
-      setErrorMessage("Please enter a valid Annual HRA Received.");
-      return;
-    }
-    if (isNaN(rentNum) || rentNum < 0) {
-      setErrorMessage("Please enter a valid Annual Rent Paid.");
-      return;
-    }
-
-    setErrorMessage("");
-    setIsLoading(true);
-
-    try {
-      // Direct local calculation for instant responsiveness
-      const localRes = calculateHRAExemption(basicNum, hraNum, rentNum, isMetro);
-      setResult(localRes);
-      if (onUpdate) onUpdate(localRes);
-
-      // Also invoke backend API if available
-      try {
-        const response = await fetch("http://localhost:5001/api/tax/hra-optimizer", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            basic_salary: basicNum,
-            hra_received: hraNum,
-            rent_paid: rentNum,
-            is_metro: isMetro,
-          }),
-        });
-        const data = await response.json();
-        if (data.success && data.data) {
-          const apiRes = {
-            annualBasic: basicNum,
-            annualHra: hraNum,
-            annualRent: rentNum,
-            isMetro,
-            exemption: data.data.exemption,
-            remainingTaxableHra:
-              data.data.remaining_taxable_hra !== undefined
-                ? data.data.remaining_taxable_hra
-                : Math.max(0, hraNum - data.data.exemption),
-            ruleApplied: data.data.rule_applied,
-            breakdown: {
-              actualHra: data.data.breakdown.actual_hra,
-              percentageOfBasic: data.data.breakdown.percentage_of_basic,
-              rentMinus10pctBasic: data.data.breakdown.rent_minus_10pct_basic,
-            },
-          };
-          setResult(apiRes);
-          if (onUpdate) onUpdate(apiRes);
-        }
-      } catch (apiErr) {
-        // Local calculation is already set
-      }
-    } catch (e) {
-      setErrorMessage("Error calculating HRA exemption. Please verify your numbers.");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  // Run initial calculation once
+  // Run initial calculation once on mount
   useEffect(() => {
     if (initialBasic > 0 && initialHra > 0) {
       const res = calculateHRAExemption(initialBasic, initialHra, initialRent, initialIsMetro);
       setResult(res);
+      if (onUpdate) onUpdate(res);
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (
@@ -231,15 +212,18 @@ export function HRAOptimizer({
         <div className="w-10 h-10 rounded-lg bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center">
           <Home className="w-5 h-5 text-emerald-400" />
         </div>
-        <div>
+        <div className="flex-1">
           <h3 className="font-display font-semibold text-lg text-foreground tracking-tight flex items-center gap-2">
             Smart HRA Optimizer
             <span className="text-[10px] font-mono bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded border border-emerald-500/30">
               Section 10(13A)
             </span>
+            <span className="text-[10px] font-mono bg-blue-500/20 text-blue-400 px-2 py-0.5 rounded border border-blue-500/30 flex items-center gap-1">
+              <Zap className="w-2.5 h-2.5" /> Live
+            </span>
           </h3>
           <p className="text-xs text-muted-foreground font-mono">
-            Synchronized monthly & annual inputs with exact statutory exemption matrix
+            Results update instantly as you type · Enter Gross Salary to auto-fill fields
           </p>
         </div>
       </div>
@@ -249,9 +233,12 @@ export function HRAOptimizer({
         <div className="space-y-4">
           {/* Gross / Total Salary */}
           <div className="rounded-lg border border-emerald-500/30 p-3 bg-emerald-500/5 space-y-2">
-            <span className="text-xs font-mono font-bold text-emerald-400 uppercase tracking-wider block">
-              0. Gross / Total Salary
-            </span>
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-mono font-bold text-emerald-400 uppercase tracking-wider">
+                0. Gross / Total Salary
+              </span>
+              <span className="text-[10px] font-mono text-emerald-400/70">Auto-fills Basic & HRA if empty</span>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-[11px] font-mono text-muted-foreground mb-1 block">
@@ -421,13 +408,11 @@ export function HRAOptimizer({
                 type="button"
                 onClick={() => {
                   setIsMetro(true);
-                  if (result) {
-                    const res = calculateHRAExemption(
-                      parseFloat(annualBasic) || 0,
-                      parseFloat(annualHra) || 0,
-                      parseFloat(annualRent) || 0,
-                      true
-                    );
+                  const basicNum = parseFloat(annualBasic);
+                  const hraNum = parseFloat(annualHra);
+                  const rentNum = parseFloat(annualRent);
+                  if (!isNaN(basicNum) && basicNum > 0 && !isNaN(hraNum) && !isNaN(rentNum)) {
+                    const res = calculateHRAExemption(basicNum, hraNum, rentNum, true);
                     setResult(res);
                     if (onUpdate) onUpdate(res);
                   }
@@ -444,13 +429,11 @@ export function HRAOptimizer({
                 type="button"
                 onClick={() => {
                   setIsMetro(false);
-                  if (result) {
-                    const res = calculateHRAExemption(
-                      parseFloat(annualBasic) || 0,
-                      parseFloat(annualHra) || 0,
-                      parseFloat(annualRent) || 0,
-                      false
-                    );
+                  const basicNum = parseFloat(annualBasic);
+                  const hraNum = parseFloat(annualHra);
+                  const rentNum = parseFloat(annualRent);
+                  if (!isNaN(basicNum) && basicNum > 0 && !isNaN(hraNum) && !isNaN(rentNum)) {
+                    const res = calculateHRAExemption(basicNum, hraNum, rentNum, false);
                     setResult(res);
                     if (onUpdate) onUpdate(res);
                   }
@@ -472,15 +455,6 @@ export function HRAOptimizer({
               <span>{errorMessage}</span>
             </div>
           )}
-
-          <Button
-            onClick={handleCalculate}
-            disabled={isLoading || !annualBasic || !annualHra || !annualRent}
-            className="w-full mt-2 bg-emerald-500 text-black hover:bg-emerald-400 font-bold font-mono text-sm h-10 shadow-lg shadow-emerald-500/20 transition-all hover:scale-[1.01]"
-          >
-            {isLoading ? "Optimizing HRA..." : "Optimize HRA Exemption"}
-            {!isLoading && <ArrowRight className="w-4 h-4 ml-2" />}
-          </Button>
         </div>
 
         {/* Results Panel */}
@@ -489,7 +463,7 @@ export function HRAOptimizer({
             <div className="text-center text-muted-foreground flex flex-col items-center">
               <Calculator className="w-10 h-10 mb-3 opacity-20 text-emerald-400" />
               <p className="text-sm font-mono font-medium">
-                Enter your monthly or annual salary figures above to calculate the maximum legal tax exemption under Section 10(13A).
+                Enter your salary figures above. Results appear instantly as you type.
               </p>
             </div>
           ) : (
@@ -525,7 +499,7 @@ export function HRAOptimizer({
                 </div>
                 <div className="flex justify-between items-center text-xs font-mono p-2 rounded bg-muted/30">
                   <span className="text-muted-foreground">
-                    2. {isMetro ? "50%" : "40%"} of Annual Basic ({isMetro ? "Metro" : "Non-Metro"})
+                    2. {result.isMetro ? "50%" : "40%"} of Annual Basic ({result.isMetro ? "Metro" : "Non-Metro"})
                   </span>
                   <span
                     className={`font-bold ${
